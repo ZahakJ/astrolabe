@@ -184,6 +184,17 @@ const builtins = new Set();
   }
 })("server/index.ts");
 
+// The main process runs in the same package and resolves from the same
+// node_modules, so a bare package electron/ imports (the update verifier's
+// @noble libraries, electron/hs1.ts) is held to the same rule: in both
+// package.json files, at the same spec. `electron` itself is Electron's.
+for (const f of readdirSync(path.join(root, "electron")).filter((f) => f.endsWith(".ts"))) {
+  for (const spec of specifiers(read(`electron/${f}`))) {
+    if (spec.startsWith("node:") || spec.startsWith(".") || spec === "electron") continue;
+    bare.add(packageName(spec));
+  }
+}
+
 // A server module that reaches into client/ would be a much larger problem
 // than a missing dependency, and this walk is the only place it would show.
 for (const rel of visited) {
