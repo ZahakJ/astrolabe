@@ -53,10 +53,10 @@ import { spawn } from "node:child_process";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { RELEASE_PIN_FILE } from "./release-keys.ts";
-import { downloadVerifiedAsset, findSignedRelease, type NetOpts, type VerifiedRelease } from "./releaseFetch.ts";
+import { downloadVerifiedAsset, findSignedRelease, verifyStagedFile, type NetOpts, type VerifiedRelease } from "./releaseFetch.ts";
 import { releasePins, UpdateRefused, type ManifestAsset } from "./releaseManifest.ts";
 import { loadPrefs, savePrefs } from "./store.ts";
-import { decideUpdate, type UpdatesPref } from "./updatePolicy.ts";
+import { decideUpdate, tellRefusal, type RefusalMemory, type UpdatesPref } from "./updatePolicy.ts";
 
 const REPO = "ZahakJ/astrolabe";
 /** The repository's name before the rename. GitHub redirects the old name,
@@ -103,7 +103,7 @@ function notify(state: UpdateState): void {
 let timer: NodeJS.Timeout | null = null;
 let busy = false;
 /** The downloaded, verified AppImage waiting for a relaunch, if any. */
-let staged: { file: string; version: string } | null = null;
+let staged: { file: string; version: string; entry: ManifestAsset } | null = null;
 /** The newer, VERIFIED release the last check found — what "Download"
  *  fetches — so the click does not have to ask GitHub again for something it
  *  was just told, and acts on the manifest that was verified, not a re-read. */
@@ -112,6 +112,10 @@ let found: VerifiedRelease | null = null;
  *  finding it again every six hours is not news, and a reminder that repeats
  *  is the "annoying reminder" the preference exists to switch off. */
 let reminded: string | null = null;
+/** Refused releases this launch has already spoken about (updatePolicy.ts
+ *  tellRefusal: the timer says a refusal once per tag; `unsigned` waits a
+ *  tick for a release whose assets are still uploading). */
+const refusals: RefusalMemory = { told: new Set(), unsignedSeen: new Set() };
 /** What the renderer last heard, so a window opened later can draw the pill
  *  without a fresh check and without a second toast (main.ts hands it over
  *  in `hello`). */
@@ -195,7 +199,13 @@ export async function checkForUpdates(manual = false): Promise<void> {
     console.error("astrolabe: update check failed", err);
     // A refusal is said only to a person who asked, like any failed check;
     // the timer stays quiet and tries again in six hours.
-    if (manual) notify({ phase: "failed", version: current, ...(err instanceof UpdateRefused ? { reason: "unverified" as const } : {}) });
+    // A network failure is answered only to a person who asked; a refused
+    // release also by the timer, once per tag (G3 ruling Q2).
+    if (err instanceof UpdateRefused) {
+      if (tellRefusal({ reason: err.reason, tag: err.tag ?? "", manual }, refusals)) {
+        notify({ phase: "failed", version: current, reason: "unverified" });
+      }
+    } else if (manual) notify({ phase: "failed", version: current });
   } finally {
     busy = false;
   }
@@ -271,7 +281,7 @@ export async function downloadUpdate(): Promise<void> {
         const mode = (await fs.stat(self)).mode & 0o777;
         await fs.chmod(tmp, mode || 0o755);
       }
-      staged = { file: tmp, version: tag };
+      staged = { file: tmp, version: tag, entry: asset };
       notify({ phase: "ready", version: tag });
     } catch (err) {
       await fs.rm(tmp, { force: true }).catch(() => {});
@@ -302,6 +312,19 @@ export async function applyStagedUpdate(): Promise<void> {
     void shell.openExternal(RELEASES_PAGE);
     return;
   }
+  // The file may have waited days since its download: check it again, by
+  // path, immediately before it is renamed over the app or run (G3 F3).
+  const ready = staged;
+  staged = null;
+  try {
+    await verifyStagedFile(ready.file, ready.entry);
+  } catch (err) {
+    console.error("astrolabe: staged update refused", err);
+    notify({ phase: "failed", version: ready.version, reason: "mismatch" });
+    lastState = { phase: "available", version: ready.version, installable: true };
+    return;
+  }
+  staged = ready;
   if (kind === "windows") {
     // The installer runs on its own, silently, and relaunches the app when it
     // is done (`--force-run`); this process only has to get out of its way.

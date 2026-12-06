@@ -651,7 +651,12 @@ releaseManifest.ts, hs1.ts): a newer tag is offered only after `release-manifest
 `desktop dist` refuses to run with none). The manifest's version must be newer than the running
 one and equal the tag; the asset is chosen from the manifest, downloaded to at most its signed
 size and kept only on an exact size and SHA-256 match. Every failure refuses; `failed` then
-carries `reason: "unverified" | "mismatch"` so the toast says nothing was installed. No unsigned
+carries `reason: "unverified" | "mismatch"` so the toast says nothing was installed. The timer
+says a refusal once per tag per launch (`tellRefusal` in updatePolicy.ts; `unsigned` only when the
+same tag is still unsigned a tick later; `no-keys` never). Every request has a 30 s connect and
+body-idle timeout, so `busy` always clears; the staging file is created exclusively and re-hashed
+(regular file, signed size and SHA-256) immediately before the rename or the installer spawn.
+After an upload, `scripts/check-published-release.ts` verifies what GitHub serves. No unsigned
 fallback (no legacy: the first signed release is the first HS1 one). **The Android
 shell** (mobile/, `UpdateCheck.java`, 3.4.0) asks the same endpoint once per launch on a thread,
 compares `tag_name` with `BuildConfig.VERSION_NAME`, and offers the first `.apk` asset in an

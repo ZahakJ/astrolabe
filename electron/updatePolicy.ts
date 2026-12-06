@@ -78,3 +78,34 @@ export function decideUpdate(s: UpdateSituation): UpdateDecision {
 export function parseUpdatesPref(raw: unknown): UpdatesPref {
   return raw === "off" ? "off" : "notify";
 }
+
+/** What this launch remembers about refused releases (electron/update.ts). */
+export interface RefusalMemory {
+  /** Tags the reader has already been told about. */
+  told: Set<string>;
+  /** Tags the timer has seen without a signed manifest once. */
+  unsignedSeen: Set<string>;
+}
+
+/** Whether a refused release is said out loud (G3 ruling Q2).
+ *
+ *  A person who asked is always answered. The six-hour timer says it once
+ *  per tag per launch when the release is signed wrongly or names the wrong
+ *  version (`bad-signature`, `bad-manifest`, `tag-mismatch`, `not-newer`),
+ *  so a reader learns a published release is being refused instead of
+ *  sitting on an old build for weeks. `unsigned` waits one tick, because a
+ *  release is briefly without its manifest while its assets upload; the same
+ *  tag still unsigned six hours later is said. `no-keys` (a dev build, which
+ *  pins no release key) is never said by the timer. This is not a tamper
+ *  alarm: whoever controls the releases API can simply answer "current". */
+export function tellRefusal(s: { reason: string; tag: string; manual: boolean }, m: RefusalMemory): boolean {
+  if (s.manual) return true;
+  if (s.reason === "no-keys") return false;
+  if (s.reason === "unsigned" && !m.unsignedSeen.has(s.tag)) {
+    m.unsignedSeen.add(s.tag);
+    return false;
+  }
+  if (m.told.has(s.tag)) return false;
+  m.told.add(s.tag);
+  return true;
+}

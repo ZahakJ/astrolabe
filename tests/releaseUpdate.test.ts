@@ -11,14 +11,16 @@
 
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFile, spawnSync } from "node:child_process";
+import { promisify } from "node:util";
+import { chmodSync, existsSync, lstatSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { after, before, beforeEach, describe, it } from "node:test";
 import { parsePins, type Pin } from "../electron/hs1.ts";
-import { downloadVerifiedAsset, findSignedRelease, type NetOpts, type VerifiedRelease } from "../electron/releaseFetch.ts";
+import { downloadVerifiedAsset, findSignedRelease, verifyStagedFile, type NetOpts, type VerifiedRelease } from "../electron/releaseFetch.ts";
+import { tellRefusal, type RefusalMemory } from "../electron/updatePolicy.ts";
 import {
   MANIFEST_CTX,
   MANIFEST_NAME,
@@ -48,13 +50,20 @@ const NET: NetOpts = { userAgent: "astrolabe-test", allowHttp: true };
 let server: Server;
 let base = "";
 const files = new Map<string, Buffer>();
-let latest: { tag_name: string; assets: { name: string; browser_download_url: string }[] } = { tag_name: "", assets: [] };
+let latest: { tag_name: string; assets: { name: string; size?: number; browser_download_url: string }[] } = { tag_name: "", assets: [] };
 const requests: string[] = [];
 
 before(async () => {
   server = createServer((req, res) => {
     const url = req.url ?? "";
     requests.push(url);
+    if (url === "/stall") return; // accepts, never answers
+    if (url.startsWith("/dl-stall/")) {
+      const body = files.get(decodeURIComponent(url.slice("/dl-stall/".length))) ?? Buffer.alloc(0);
+      res.writeHead(200, { "content-length": String(body.length) });
+      res.write(body.subarray(0, body.length >> 1)); // half, then silence
+      return;
+    }
     if (url === "/api/latest") {
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify(latest));
@@ -79,7 +88,13 @@ before(async () => {
   assert.ok(addr && typeof addr === "object");
   base = `http://127.0.0.1:${addr.port}`;
 });
-after(() => new Promise<void>((r) => server.close(() => r())));
+after(
+  () =>
+    new Promise<void>((r) => {
+      server.closeAllConnections();
+      server.close(() => r());
+    }),
+);
 
 let dir = "";
 beforeEach(() => {
@@ -119,6 +134,7 @@ function publish(spec: ReleaseSpec = {}): void {
     tag_name: spec.tag ?? `v${version}`,
     assets: names.map((n) => ({
       name: n,
+      size: (files.get(n) ?? Buffer.alloc(0)).length,
       browser_download_url: `${base}/${n === ASSET && spec.redirectAsset ? "redirect" : "dl"}/${encodeURIComponent(n)}`,
     })),
   };
@@ -308,6 +324,159 @@ describe("the keys compiled into this build", () => {
 // The release side: scripts/release-manifest.ts signs with the real hsig (Go)
 // and the app's verifier (TypeScript) must accept exactly that output. Needs
 // the hsig binary: $HSIG, or `hsig` on PATH.
+describe("a stalled server never freezes the updater (G3 F2)", () => {
+  const FAST: NetOpts = { ...NET, timeoutMs: 300 };
+
+  it("a releases endpoint that accepts and never answers is a timeout, not a hang", async () => {
+    const t0 = Date.now();
+    await assert.rejects(findSignedRelease([`${base}/stall`], CURRENT, PINS, FAST), /timed out|stalled/);
+    assert.ok(Date.now() - t0 < 5000);
+  });
+
+  it("an asset that stops mid-body is a timeout, and the partial file is deleted", async () => {
+    publish();
+    const release = await check();
+    release.urls.set(ASSET, `${base}/dl-stall/${encodeURIComponent(ASSET)}`);
+    const to = path.join(dir, `.${ASSET}.part`);
+    const entry = release.manifest.assets[0];
+    await assert.rejects(downloadVerifiedAsset(release, entry, to, FAST), (err: unknown) => {
+      assert.ok(!(err instanceof UpdateRefused), "a stall is a network failure, not a forgery");
+      assert.match(String(err), /timed out|stalled/);
+      return true;
+    });
+    assert.equal(existsSync(to), false);
+  });
+});
+
+describe("the staged file is checked again before it is used (G3 F3)", () => {
+  it("a file swapped after download is refused and deleted at install time", async () => {
+    publish();
+    const release = await check();
+    const file = await install(release);
+    const entry = release.manifest.assets[0];
+    await verifyStagedFile(file, entry); // untouched: fine
+    const evil = Buffer.from(APPIMAGE);
+    evil[0] ^= 0xff;
+    writeFileSync(file, evil);
+    await assert.rejects(verifyStagedFile(file, entry), (err: unknown) => err instanceof UpdateRefused && err.reason === "asset-mismatch");
+    assert.equal(existsSync(file), false);
+  });
+
+  it("a staged path replaced by a symlink (even to the genuine bytes) is refused", async () => {
+    publish();
+    const release = await check();
+    const file = await install(release);
+    const genuine = path.join(dir, "genuine-copy");
+    writeFileSync(genuine, APPIMAGE);
+    rmSync(file);
+    symlinkSync(genuine, file);
+    await assert.rejects(verifyStagedFile(file, release.manifest.assets[0]), UpdateRefused);
+  });
+
+  it("a symlink planted at the staging name is never written through", async () => {
+    publish();
+    const release = await check();
+    const victim = path.join(dir, "victim");
+    writeFileSync(victim, "do not overwrite");
+    const to = path.join(dir, `.${ASSET}.part`);
+    symlinkSync(victim, to);
+    await downloadVerifiedAsset(release, release.manifest.assets[0], to, NET);
+    assert.equal(readFileSync(victim, "utf8"), "do not overwrite");
+    assert.ok(lstatSync(to).isFile());
+  });
+});
+
+describe("which refusals the six-hour timer says out loud (G3 F1)", () => {
+  const mem = (): RefusalMemory => ({ told: new Set(), unsignedSeen: new Set() });
+
+  it("bad-signature, bad-manifest, tag-mismatch, not-newer: once per tag per launch", () => {
+    for (const reason of ["bad-signature", "bad-manifest", "tag-mismatch", "not-newer"] as const) {
+      const m = mem();
+      assert.equal(tellRefusal({ reason, tag: "v3.47.0", manual: false }, m), true, reason);
+      assert.equal(tellRefusal({ reason, tag: "v3.47.0", manual: false }, m), false, reason);
+      assert.equal(tellRefusal({ reason, tag: "v3.47.1", manual: false }, m), true, reason);
+    }
+  });
+
+  it("unsigned: quiet on first sighting (assets still uploading), said when the same tag is still unsigned next tick, then once", () => {
+    const m = mem();
+    assert.equal(tellRefusal({ reason: "unsigned", tag: "v3.47.0", manual: false }, m), false);
+    assert.equal(tellRefusal({ reason: "unsigned", tag: "v3.47.0", manual: false }, m), true);
+    assert.equal(tellRefusal({ reason: "unsigned", tag: "v3.47.0", manual: false }, m), false);
+    assert.equal(tellRefusal({ reason: "unsigned", tag: "v3.48.0", manual: false }, m), false);
+  });
+
+  it("no-keys (a dev build) stays quiet on the timer", () => {
+    const m = mem();
+    for (let i = 0; i < 3; i += 1) assert.equal(tellRefusal({ reason: "no-keys", tag: "v3.47.0", manual: false }, m), false);
+  });
+
+  it("a person who asked is always answered", () => {
+    const m = mem();
+    for (const reason of ["no-keys", "unsigned", "bad-signature", "not-newer"] as const) {
+      assert.equal(tellRefusal({ reason, tag: "v3.47.0", manual: true }, m), true);
+      assert.equal(tellRefusal({ reason, tag: "v3.47.0", manual: true }, m), true);
+    }
+  });
+
+  it("findSignedRelease's refusals carry the tag they refused", async () => {
+    publish({ key: UNPINNED });
+    await assert.rejects(findSignedRelease([`${base}/api/latest`], CURRENT, PINS, NET), (err: unknown) => err instanceof UpdateRefused && err.tag === "v3.47.0");
+  });
+});
+
+describe("check-published-release: the release-side check after upload", () => {
+  const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+  const script = path.join(root, "scripts/check-published-release.ts");
+  const run = async (args: string[]): Promise<{ code: number; out: string }> => {
+    try {
+      const r = await promisify(execFile)(process.execPath, [script, ...args]);
+      return { code: 0, out: r.stdout + r.stderr };
+    } catch (err) {
+      const e = err as { code: number; stdout: string; stderr: string };
+      return { code: e.code, out: e.stdout + e.stderr };
+    }
+  };
+  const real = freshKey();
+  let pinsFile = "";
+  before(() => {
+    pinsFile = path.join(mkdtempSync(path.join(os.tmpdir(), "astrolabe-pub-")), "pins.txt");
+    writeFileSync(pinsFile, `${pinLine(real, "desktop")}\n`);
+  });
+
+  it("passes a correctly published release, sizes and (with --download) bytes", async () => {
+    publish({ key: real });
+    const r = await run(["--tag", "v3.47.0", "--api", `${base}/api/latest`, "--pins", pinsFile, "--download"]);
+    assert.equal(r.code, 0, r.out);
+    assert.match(r.out, /verifies/);
+  });
+
+  it("fails a release signed by a key the build does not pin, or not signed at all", async () => {
+    publish({ key: UNPINNED });
+    assert.equal((await run(["--tag", "v3.47.0", "--api", `${base}/api/latest`, "--pins", pinsFile])).code, 1);
+    publish({ key: real, signature: null });
+    assert.equal((await run(["--tag", "v3.47.0", "--api", `${base}/api/latest`, "--pins", pinsFile])).code, 1);
+  });
+
+  it("fails an uploaded asset whose bytes differ from the signed ones", async () => {
+    const bad = Buffer.from(APPIMAGE);
+    bad[7] ^= 1;
+    publish({ key: real, asset: bad });
+    const r = await run(["--tag", "v3.47.0", "--api", `${base}/api/latest`, "--pins", pinsFile, "--download"]);
+    assert.equal(r.code, 1, r.out);
+    assert.match(r.out, /BYTES/);
+  });
+
+  it("refuses to count test keys as release keys", async () => {
+    publish();
+    const testPins = path.join(path.dirname(pinsFile), "test-pins.txt");
+    writeFileSync(testPins, `${pinLine(DESKTOP, "desktop")}\n`);
+    const r = await run(["--tag", "v3.47.0", "--api", `${base}/api/latest`, "--pins", testPins]);
+    assert.equal(r.code, 1);
+    assert.match(r.out, /pins no release key/);
+  });
+});
+
 describe("release script + hsig interop", () => {
   const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
   const hsig = process.env.HSIG ?? "hsig";

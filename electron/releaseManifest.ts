@@ -78,6 +78,8 @@ export type RefuseReason =
 
 export class UpdateRefused extends Error {
   readonly reason: RefuseReason;
+  /** The release tag that was refused, when the refusal concerns one. */
+  tag?: string;
   constructor(reason: RefuseReason, detail: string) {
     super(`update refused (${reason}): ${detail}`);
     this.reason = reason;

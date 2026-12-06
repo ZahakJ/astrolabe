@@ -33,6 +33,7 @@ In dev mode you open port 5801; requests to `/api` are passed through to the ser
 | `npm run serve` | Serve without rebuilding |
 | `node scripts/rebrand.mjs --name … --icon …` | Stamp your own product name and icon on the desktop build before `npm --prefix desktop run dist` ([the desktop app](desktop.md#your-own-name-and-icon)) |
 | `node scripts/release-manifest.ts <assets>` | Write `release-manifest.json` (version, each asset's size and SHA-256) and sign it with `hsig sign`, key `~/.config/astrolabe-release/desktop.hs1key` or `--key`; the desktop updater installs nothing without it ([updates](desktop.md#updates)). `npm --prefix desktop run dist` first runs `node scripts/gen-release-keys.ts --release`, which refuses a build whose `keys/release-keys.txt` pins only test keys |
+| `node scripts/check-published-release.ts [--tag vX.Y.Z] [--download]` | After uploading a release, fetch what GitHub serves and verify it as an installed app will: signed manifest under the real keys, every signed asset uploaded at its signed size, and with `--download` its SHA-256 |
 | `npm run hash-password` | Prompt (no echo, or piped stdin) and print an argon2id hash for `ADMIN_PASSWORD_HASH` |
 | `npm run typecheck` | `tsc --noEmit` — the strict TypeScript gate |
 | `npm test` | The unit suite, `node --test tests/*.test.ts`: the pure logic under `shared/`, `server/` and `client/`, no browser. It is the release gate, and it runs the same code as several of the gates below (`check-keymap`, `check-docs`) from a second door |

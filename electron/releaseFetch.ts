@@ -37,6 +37,31 @@ export interface NetOpts {
   userAgent: string;
   /** Plain http:// is refused unless this is set. Only tests set it. */
   allowHttp?: boolean;
+  /** Connect/headers timeout, and the longest silence allowed inside a body.
+   *  Default 30 s. A stalled server must fail the request, never hang it:
+   *  update.ts's `busy` flag waits on these promises (G3 F2). */
+  timeoutMs?: number;
+}
+
+const DEFAULT_TIMEOUT_MS = 30_000;
+const timeoutOf = (opts: NetOpts): number => opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+
+/** Fail `res` if it goes quiet for `ms`, or closes before its end. */
+function guardBody(res: IncomingMessage, ms: number, fail: (err: Error) => void): void {
+  let timer = setTimeout(stall, ms);
+  function stall(): void {
+    const err = new Error(`download stalled: no data for ${ms} ms`);
+    res.destroy(err);
+    fail(err);
+  }
+  res.on("data", () => {
+    clearTimeout(timer);
+    timer = setTimeout(stall, ms);
+  });
+  res.on("close", () => {
+    clearTimeout(timer);
+    if (!res.complete) fail(new Error("the connection closed before the end of the response"));
+  });
 }
 
 export interface GithubAsset {
@@ -81,7 +106,7 @@ function open(url: string, opts: NetOpts, accept: string | undefined, depth = 0)
     }
     const headers: Record<string, string> = { "user-agent": opts.userAgent };
     if (accept) headers.accept = accept;
-    const req = get(url, { headers }, (res) => {
+    const req = get(url, { headers, timeout: timeoutOf(opts) }, (res) => {
       const where = res.headers.location;
       if (res.statusCode !== undefined && res.statusCode >= 300 && res.statusCode < 400 && where) {
         res.resume();
@@ -95,6 +120,7 @@ function open(url: string, opts: NetOpts, accept: string | undefined, depth = 0)
       }
       resolve(res);
     });
+    req.on("timeout", () => req.destroy(new Error(`timed out waiting for ${new URL(url).host}`)));
     req.on("error", reject);
   });
 }
@@ -116,6 +142,7 @@ export async function fetchBytes(url: string, max: number, opts: NetOpts, accept
     });
     res.on("end", () => resolve(new Uint8Array(Buffer.concat(chunks))));
     res.on("error", reject);
+    guardBody(res, timeoutOf(opts), reject);
   });
 }
 
@@ -136,6 +163,17 @@ export async function findSignedRelease(apiUrls: string[], current: string, pins
   const tag = typeof release.tag_name === "string" ? release.tag_name : "";
   if (!tag || !newer(tag, current)) return { status: "current", tag };
 
+  try {
+    return await verifyRelease(release, tag, current, pins, opts);
+  } catch (err) {
+    // The tag rides on the refusal so the timer can say it once per release
+    // (electron/updatePolicy.ts tellRefusal). The checks' order is unchanged.
+    if (err instanceof UpdateRefused) err.tag = tag;
+    throw err;
+  }
+}
+
+async function verifyRelease(release: { assets?: unknown }, tag: string, current: string, pins: readonly Pin[], opts: NetOpts): Promise<CheckResult> {
   if (pins.length === 0) throw new UpdateRefused("no-keys", "this build pins no release key");
   const urls = new Map<string, string>();
   for (const a of Array.isArray(release.assets) ? (release.assets as GithubAsset[]) : []) {
@@ -182,9 +220,19 @@ export async function downloadVerifiedAsset(
   const url = release.urls.get(asset.name);
   if (entry === undefined || url === undefined) throw new UpdateRefused("no-asset", `no ${asset.name} in release ${release.tag}`);
   try {
-    const res = await open(url, opts, undefined);
+    // Created exclusively: whatever sits at the staging name (an old part
+    // file, or a planted symlink) is removed, never written through (G3 F3).
+    await fs.rm(to, { force: true });
+    const out = createWriteStream(to, { flags: "wx", mode: 0o600 });
+    await new Promise<void>((resolve, reject) => {
+      out.once("open", () => resolve());
+      out.once("error", reject);
+    });
+    const res = await open(url, opts, undefined).catch((err: unknown) => {
+      out.destroy();
+      throw err;
+    });
     const bytes = await new Promise<number>((resolve, reject) => {
-      const out = createWriteStream(to, { mode: 0o600 });
       let n = 0;
       let over = false;
       res.on("data", (c: Buffer) => {
@@ -203,6 +251,10 @@ export async function downloadVerifiedAsset(
       out.on("finish", () => out.close(() => resolve(n)));
       out.on("error", reject);
       res.on("error", reject);
+      guardBody(res, timeoutOf(opts), (err) => {
+        out.destroy();
+        reject(err);
+      });
     });
     // Short is a broken connection, not a forgery: an ordinary error, retried
     // by the same click. Longer was refused above, mid-stream.
@@ -212,5 +264,23 @@ export async function downloadVerifiedAsset(
   } catch (err) {
     await fs.rm(to, { force: true }).catch(() => {});
     throw err;
+  }
+}
+
+/** Check a staged download again immediately before it is installed: it must
+ *  still be a regular file (not a symlink) with the signed size and SHA-256.
+ *  The file may have sat on disk for days between download and "Restart";
+ *  anything else is deleted and refused (G3 F3). */
+export async function verifyStagedFile(file: string, entry: ManifestAsset): Promise<void> {
+  let ok = false;
+  try {
+    const st = await fs.lstat(file);
+    ok = st.isFile() && st.size === entry.size && (await sha256File(file)) === entry.sha256;
+  } catch {
+    ok = false;
+  }
+  if (!ok) {
+    await fs.rm(file, { force: true }).catch(() => {});
+    throw new UpdateRefused("asset-mismatch", `the staged ${entry.name} no longer matches the signed manifest`);
   }
 }

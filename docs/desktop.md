@@ -149,8 +149,9 @@ beside it, made with a post-quantum hybrid key (ML-DSA-65 and Ed25519; both must
 checks that signature against the keys built into it **before** it tells you a release exists,
 refuses a release that is not newer than the one you run, and keeps a download only if it matches
 the signed list byte for byte. So a file that arrived incomplete or altered never starts, and
-neither does one that someone put on the releases page without the release key. When a check or
-a download is refused, the app says so and installs nothing. The **deb** and **pacman**
+neither does one that someone put on the releases page without the release key. When a release is refused, the app says so once and installs nothing (a release found without
+its signed list gets one more look six hours later before the app mentions it, since its files may
+still have been uploading). The **deb** and **pacman**
 packages belong to a package manager, so there the chip opens the releases page instead. The
 [Android app](mobile.md#updates) watches the same releases page in its own way, described on its
 page.
