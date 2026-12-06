@@ -93,7 +93,10 @@ npm --prefix desktop run dist
 
 Every file in `desktop/release` then carries your name and icon. The update check still looks at
 the releases page the build was made from (`RELEASES_PAGE` in `electron/update.ts`); point it at
-your own if you publish your own releases.
+your own if you publish your own releases. Updates are signed, so a build needs your own release
+key too: `npm --prefix desktop run dist` refuses to start until `keys/release-keys.txt` pins a key
+that is not a test key (an HS1 key, made with `hsig keygen`), and
+`scripts/release-manifest.ts` signs each release with it.
 
 ## The reference window
 
@@ -140,9 +143,14 @@ The menu item still works when the check is off.
 What "restart" does depends on how the app was installed. The **AppImage** is replaced at its
 own path and relaunched: the app closes, and a moment later the new file starts on its own.
 The **Windows** install runs
-the new installer silently, and the installer relaunches the app. Both downloads are checked
-against the fingerprint published with the release before anything runs, so a file that arrived
-incomplete or altered never starts. The **deb** and **pacman**
+the new installer silently, and the installer relaunches the app. Every release carries a signed
+list of its files (`release-manifest.json`, with each file's size and SHA-256) and the signature
+beside it, made with a post-quantum hybrid key (ML-DSA-65 and Ed25519; both must verify). The app
+checks that signature against the keys built into it **before** it tells you a release exists,
+refuses a release that is not newer than the one you run, and keeps a download only if it matches
+the signed list byte for byte. So a file that arrived incomplete or altered never starts, and
+neither does one that someone put on the releases page without the release key. When a check or
+a download is refused, the app says so and installs nothing. The **deb** and **pacman**
 packages belong to a package manager, so there the chip opens the releases page instead. The
 [Android app](mobile.md#updates) watches the same releases page in its own way, described on its
 page.

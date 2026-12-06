@@ -279,7 +279,11 @@ export async function mountDesktop(): Promise<void> {
         // The same phase answers a check that could not reach GitHub and a
         // download that broke off; the phase before it says which, and the
         // download's sentence names the way back (the chip, still offering).
-        if (brokenDownload) toast(tf("updateDownloadFailed", { version }), "error");
+        // A refusal says so: an unsigned release or bytes that do not match
+        // the signed manifest are not "try again later" (electron/update.ts).
+        if (state.reason === "mismatch") toast(t("updateMismatch"), "error");
+        else if (state.reason === "unverified") toast(t("updateUnverified"), "error");
+        else if (brokenDownload) toast(tf("updateDownloadFailed", { version }), "error");
         else toast(t("updateFailed"), "error");
         break;
     }

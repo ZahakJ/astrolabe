@@ -113,7 +113,9 @@ desktop, Android), the interface language and the user agent, in both languages 
   the GitHub release body: what changed, one line each, with a link to the manual page.
 - Lead with anything that needs action: a changed setting, a migration, a minimum Node version.
 - List the assets with what each is for (AppImage: any Linux; deb: Debian/Ubuntu; pacman: Arch;
-  exe: Windows; apk: Android) and keep the `SHA256SUMS` file.
+  exe: Windows; apk: Android), with `release-manifest.json` and `release-manifest.json.hsig` (the
+  signed list the desktop updater requires; `node scripts/release-manifest.ts <assets>`), and keep
+  the `SHA256SUMS` file for builds older than signed updates.
 - Patch releases get a one-paragraph body. Minor releases get a short list.
 - Credit contributors by handle in the release that ships their change.
 - Write for someone choosing a notes app. Lead with what a reader of the notes or the site gets;

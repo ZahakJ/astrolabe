@@ -3285,6 +3285,11 @@ const en = {
   updateChipReady: "Astrolabe {version} is downloaded and verified. Restart to use it.",
   updateFailed: "Could not check for updates — will try again later.",
   updateDownloadFailed: "The download did not complete. Click “{version} available” to try again.",
+  // A refusal, not a hiccup: the release is not signed by a key this build
+  // trusts, or the bytes that arrived are not the ones it signed. Say that
+  // nothing was installed, because that is what the reader needs to know.
+  updateUnverified: "The newest release could not be verified, so Astrolabe will not install it. Nothing was downloaded.",
+  updateMismatch: "The download did not match the signed release, so it was deleted. Nothing was installed.",
 
   // ── Panes ────────────────────────────────────────────────────────────────
   // The cap said out loud. A split that silently does nothing is indis-

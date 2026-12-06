@@ -25,9 +25,18 @@
 //     device → Software updates) stops the timer asking at all. The menu's
 //     "Check for updates…" still works by hand, because off is about not being
 //     interrupted, not about being refused an answer.
-//   · A download the reader asked for is VERIFIED by size and by the release's
-//     checksum file before it replaces anything; a truncated download can
-//     never become the installed app.
+//   · ONLY A SIGNED RELEASE IS OFFERED, AND ONLY ITS BYTES ARE INSTALLED.
+//     A release carries release-manifest.json (version; per asset its name,
+//     size and SHA-256) and its HS1 signature, release-manifest.json.hsig
+//     (ML-DSA-65 and Ed25519, both must verify; electron/hs1.ts). The check
+//     verifies that signature under the keys compiled into this build
+//     (electron/release-keys.ts) before it says "available", refuses a
+//     version that is not newer than the running one, and the download is
+//     kept only if its size and SHA-256 match the signed manifest. Whoever
+//     can edit the GitHub release cannot ship code without the release key.
+//     Any failure refuses the update; there is no unsigned fallback. The
+//     network half is electron/releaseFetch.ts, tested end to end against a
+//     local server in tests/releaseUpdate.test.ts.
 //   · The swap is atomic and the old file's mode survives — the same four
 //     rules server/vault.ts documents, one directory over. The Windows build
 //     runs the release's NSIS installer silently (`/S --force-run`) while the
@@ -41,13 +50,13 @@
 
 import { app, shell } from "electron";
 import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
-import { createReadStream, createWriteStream, promises as fs } from "node:fs";
-import { get } from "node:https";
-import type { IncomingMessage } from "node:http";
+import { promises as fs } from "node:fs";
 import path from "node:path";
+import { RELEASE_PIN_FILE } from "./release-keys.ts";
+import { downloadVerifiedAsset, findSignedRelease, type NetOpts, type VerifiedRelease } from "./releaseFetch.ts";
+import { releasePins, UpdateRefused, type ManifestAsset } from "./releaseManifest.ts";
 import { loadPrefs, savePrefs } from "./store.ts";
-import { decideUpdate, newer, type UpdatesPref } from "./updatePolicy.ts";
+import { decideUpdate, type UpdatesPref } from "./updatePolicy.ts";
 
 const REPO = "ZahakJ/astrolabe";
 /** The repository's name before the rename. GitHub redirects the old name,
@@ -74,6 +83,11 @@ export interface UpdateState {
    *  AppImage, a Windows install) — the pill offers "Download" — or only open
    *  the release page (a deb, a pacman package, a dev checkout). */
   installable?: boolean;
+  /** With "failed": why, when the answer was a refusal rather than a network
+   *  failure. "unverified": the newest release is not signed by a key this
+   *  build trusts (or is not newer than it); "mismatch": the download did not
+   *  match the signed manifest and was deleted. Absent: could not connect. */
+  reason?: "unverified" | "mismatch";
 }
 
 type Listener = (state: UpdateState) => void;
@@ -90,9 +104,10 @@ let timer: NodeJS.Timeout | null = null;
 let busy = false;
 /** The downloaded, verified AppImage waiting for a relaunch, if any. */
 let staged: { file: string; version: string } | null = null;
-/** The newer release the last check found — what "Download" fetches — so the
- *  click does not have to ask GitHub again for something it was just told. */
-let found: { tag: string; assets: Asset[] } | null = null;
+/** The newer, VERIFIED release the last check found — what "Download"
+ *  fetches — so the click does not have to ask GitHub again for something it
+ *  was just told, and acts on the manifest that was verified, not a re-read. */
+let found: VerifiedRelease | null = null;
 /** The version this launch has already said "available" about. The timer
  *  finding it again every six hours is not news, and a reminder that repeats
  *  is the "annoying reminder" the preference exists to switch off. */
@@ -121,66 +136,8 @@ export function setUpdatesPref(pref: UpdatesPref): void {
   if (pref === "notify") void checkForUpdates(false);
 }
 
-function fetchJson(url: string): Promise<unknown> {
-  return new Promise((resolve, reject) => {
-    const req = get(
-      url,
-      { headers: { "user-agent": `astrolabe-desktop/${app.getVersion()}`, accept: "application/vnd.github+json" } },
-      (res) => {
-        if (res.statusCode !== 200) {
-          res.resume();
-          reject(new Error(`GET ${url}: HTTP ${res.statusCode}`));
-          return;
-        }
-        let body = "";
-        res.setEncoding("utf8");
-        res.on("data", (chunk) => (body += chunk));
-        res.on("end", () => {
-          try {
-            resolve(JSON.parse(body));
-          } catch (err) {
-            reject(err);
-          }
-        });
-      },
-    );
-    req.on("error", reject);
-  });
-}
-
-/** Follow redirects by hand — GitHub asset downloads bounce through one — and
- *  stream to disk, resolving with the byte count actually written. */
-function download(url: string, to: string, onProgress?: (bytes: number) => void, depth = 0): Promise<number> {
-  return new Promise((resolve, reject) => {
-    if (depth > 4) {
-      reject(new Error("too many redirects"));
-      return;
-    }
-    const req = get(url, { headers: { "user-agent": `astrolabe-desktop/${app.getVersion()}` } }, (res: IncomingMessage) => {
-      const where = res.headers.location;
-      if (res.statusCode !== undefined && res.statusCode >= 300 && res.statusCode < 400 && where) {
-        res.resume();
-        resolve(download(where, to, onProgress, depth + 1));
-        return;
-      }
-      if (res.statusCode !== 200) {
-        res.resume();
-        reject(new Error(`GET asset: HTTP ${res.statusCode}`));
-        return;
-      }
-      const out = createWriteStream(to);
-      let bytes = 0;
-      res.on("data", (chunk: Buffer) => {
-        bytes += chunk.length;
-        onProgress?.(bytes);
-      });
-      res.pipe(out);
-      out.on("finish", () => out.close(() => resolve(bytes)));
-      out.on("error", reject);
-      res.on("error", reject);
-    });
-    req.on("error", reject);
-  });
+function netOpts(): NetOpts {
+  return { userAgent: `astrolabe-desktop/${app.getVersion()}` };
 }
 
 /** The path of the running AppImage, or null when this build cannot replace
@@ -197,65 +154,6 @@ function installKind(): InstallKind {
   if (selfPath() !== null) return "appimage";
   if (process.platform === "win32" && app.isPackaged) return "windows";
   return null;
-}
-
-/** Fetch a small text asset (the SHA256SUMS file), or null. */
-function fetchText(url: string, depth = 0): Promise<string | null> {
-  return new Promise((resolve) => {
-    if (depth > 4) {
-      resolve(null);
-      return;
-    }
-    const req = get(url, { headers: { "user-agent": `astrolabe-desktop/${app.getVersion()}` } }, (res: IncomingMessage) => {
-      const where = res.headers.location;
-      if (res.statusCode !== undefined && res.statusCode >= 300 && res.statusCode < 400 && where) {
-        res.resume();
-        resolve(fetchText(where, depth + 1));
-        return;
-      }
-      if (res.statusCode !== 200) {
-        res.resume();
-        resolve(null);
-        return;
-      }
-      let text = "";
-      res.setEncoding("utf8");
-      res.on("data", (chunk: string) => (text += chunk));
-      res.on("end", () => resolve(text));
-      res.on("error", () => resolve(null));
-    });
-    req.on("error", () => resolve(null));
-  });
-}
-
-function sha256Of(file: string): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const hash = createHash("sha256");
-    createReadStream(file)
-      .on("data", (chunk) => hash.update(chunk))
-      .on("end", () => resolve(hash.digest("hex")))
-      .on("error", reject);
-  });
-}
-
-/** The digest the release's SHA256SUMS file states for `name`, or null when
- *  the release carries no such file or no line for the name. */
-async function expectedDigest(assets: Asset[], name: string): Promise<string | null> {
-  const sums = assets.find((a) => typeof a.name === "string" && /^SHA256SUMS.*\.txt$/.test(a.name));
-  if (!sums?.browser_download_url) return null;
-  const text = await fetchText(sums.browser_download_url);
-  if (text === null) return null;
-  for (const line of text.split("\n")) {
-    const m = /^([0-9a-f]{64})\s+\*?(.+)$/.exec(line.trim());
-    if (m && m[2] === name) return m[1];
-  }
-  return null;
-}
-
-interface Asset {
-  name?: string;
-  size?: number;
-  browser_download_url?: string;
 }
 
 /** Look, and only look.
@@ -277,22 +175,27 @@ export async function checkForUpdates(manual = false): Promise<void> {
       notify({ phase: "ready", version: staged.version });
       return;
     }
-    const release = (await fetchJson(API_LATEST).catch(() => fetchJson(LEGACY_API_LATEST))) as { tag_name?: string; assets?: Asset[] };
-    const tag = typeof release.tag_name === "string" ? release.tag_name : "";
-    const decision = decideUpdate({ pref, manual, current, latest: tag || null, reminded });
-    if (!tag || !newer(tag, current)) {
+    // Verified here, before anything is offered: a release whose manifest is
+    // not signed by a pinned key is never "available", so no click can fetch
+    // it (electron/releaseFetch.ts has the order of the checks).
+    const result = await findSignedRelease([API_LATEST, LEGACY_API_LATEST], current, releasePins(RELEASE_PIN_FILE), netOpts());
+    if (result.status === "current") {
       // The timer stays silent about good news; the MENU says it out loud,
       // because a person who asked deserves an answer either way.
       if (manual) notify({ phase: "current", version: current });
       return;
     }
-    found = { tag, assets: release.assets ?? [] };
+    const version = result.release.tag;
+    const decision = decideUpdate({ pref, manual, current, latest: version, reminded });
+    found = result.release;
     if (!decision.remind) return;
-    reminded = tag;
-    notify({ phase: "available", version: tag, installable: assetFor(found.assets) !== null });
+    reminded = version;
+    notify({ phase: "available", version, installable: assetFor(found) !== null });
   } catch (err) {
     console.error("astrolabe: update check failed", err);
-    if (manual) notify({ phase: "failed", version: current });
+    // A refusal is said only to a person who asked, like any failed check;
+    // the timer stays quiet and tries again in six hours.
+    if (manual) notify({ phase: "failed", version: current, ...(err instanceof UpdateRefused ? { reason: "unverified" as const } : {}) });
   } finally {
     busy = false;
   }
@@ -300,23 +203,22 @@ export async function checkForUpdates(manual = false): Promise<void> {
 
 /** The release asset this build can install, or null when the build cannot
  *  replace itself or the release carries nothing for it. */
-function assetFor(assets: Asset[]): (Asset & { name: string; browser_download_url: string }) | null {
+function assetFor(release: VerifiedRelease): ManifestAsset | null {
   const kind = installKind();
   if (kind === null) return null;
-  for (const a of assets) {
-    if (typeof a.name !== "string" || typeof a.browser_download_url !== "string") continue;
-    if (kind === "appimage" ? a.name.endsWith(".AppImage") : /\.exe$/i.test(a.name)) {
-      return { ...a, name: a.name, browser_download_url: a.browser_download_url };
-    }
+  // Chosen from the SIGNED manifest, and only if the release also offers a
+  // download for that exact name.
+  for (const a of release.manifest.assets) {
+    if (!release.urls.has(a.name)) continue;
+    if (kind === "appimage" ? a.name.endsWith(".AppImage") : /\.exe$/i.test(a.name)) return a;
   }
   return null;
 }
 
 /** Fetch the release the last check found — the reader's first click.
  *
- *  Verified twice before it is called ready: the byte count against the
- *  asset's declared size, and the digest against the release's SHA256SUMS
- *  line when it carries one. A build that cannot replace itself (or a release
+ *  Checked against the signed manifest before it is called ready: never more
+ *  bytes than it states, exactly that many, and its SHA-256. A build that cannot replace itself (or a release
  *  with no asset for it) opens the release page instead, which is the answer
  *  the pill's own label already gave. */
 export async function downloadUpdate(): Promise<void> {
@@ -326,15 +228,19 @@ export async function downloadUpdate(): Promise<void> {
     return;
   }
   const kind = installKind();
-  const asset = found === null ? null : assetFor(found.assets);
+  const asset = found === null ? null : assetFor(found);
   if (found === null || kind === null || asset === null) {
     void shell.openExternal(RELEASES_PAGE);
     return;
   }
-  const { tag, assets } = found;
+  const release = found;
+  // The tag, as the pill has always shown it; findSignedRelease refused the
+  // release unless the tag names the signed manifest's version.
+  const tag = release.tag;
   busy = true;
+  let reason: UpdateState["reason"];
   try {
-    const total = typeof asset.size === "number" && asset.size > 0 ? asset.size : undefined;
+    const total = asset.size;
     notify({ phase: "downloading", version: tag, received: 0, total });
     // Progress every 200 ms, not every chunk: the renderer redraws a bar per
     // message and a 190 MB download is tens of thousands of chunks.
@@ -357,19 +263,10 @@ export async function downloadUpdate(): Promise<void> {
         : path.join(app.getPath("userData"), "updates", asset.name);
     try {
       await fs.mkdir(path.dirname(tmp), { recursive: true });
-      const bytes = await download(asset.browser_download_url, tmp, progress);
-      notify({ phase: "downloading", version: tag, received: bytes, total: total ?? bytes });
-      if (typeof asset.size === "number" && asset.size > 0 && bytes !== asset.size) {
-        throw new Error(`short download: ${bytes} of ${asset.size} bytes`);
-      }
-      // The release's own checksum file, when it carries one, is the second
-      // lock: a download that is the right size and the wrong bytes never
-      // becomes the installed app either.
-      const want = await expectedDigest(assets, asset.name);
-      if (want !== null) {
-        const got = await sha256Of(tmp);
-        if (got !== want) throw new Error(`checksum mismatch for ${asset.name}`);
-      }
+      // Size and SHA-256 against the signed manifest; a mismatch deletes
+      // the file and throws, so the wrong bytes never become the app.
+      await downloadVerifiedAsset(release, asset, tmp, netOpts(), progress);
+      notify({ phase: "downloading", version: tag, received: total, total });
       if (kind === "appimage" && self !== null) {
         const mode = (await fs.stat(self)).mode & 0o777;
         await fs.chmod(tmp, mode || 0o755);
@@ -382,13 +279,14 @@ export async function downloadUpdate(): Promise<void> {
     }
   } catch (err) {
     console.error("astrolabe: update download failed", err);
+    if (err instanceof UpdateRefused) reason = "mismatch";
     // A download the reader asked for is always answered, unlike the timer's
     // check — and the release stays `found`, so the pill's next click can try
     // again rather than waiting for the next tick to rediscover it. The
     // window that heard "failed" keeps its pill on "available" for the same
     // reason (client/desktop); what a LATER window is handed in `hello` has
     // to agree, so the remembered state is the offer, not the stumble.
-    notify({ phase: "failed", version: tag });
+    notify({ phase: "failed", version: tag, ...(reason ? { reason } : {}) });
     lastState = { phase: "available", version: tag, installable: true };
   } finally {
     busy = false;

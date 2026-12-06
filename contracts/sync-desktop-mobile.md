@@ -616,7 +616,7 @@ LOOKS and, when a newer release exists, sends `available` (with `installable`) �
 chip becomes **3.x available** and a toast offers **Download 3.x**, ONCE per version per launch
 (`reminded` in update.ts; a manual check repeats it, since a person who asked deserves an answer);
 the click calls `updateDownload` (`TO_MAIN.updateDownload`), the only path that fetches bytes,
-verified by size and by the release's `SHA256SUMS` line as before; `ready` makes the chip
+verified against the release's signed manifest (below); `ready` makes the chip
 **Restart to update**, and `updateApply` swaps/spawns as it always did. A failed download is
 `failed` after `downloading`, which the renderer turns into its own sentence while keeping the
 chip on **3.x available** — the way back is the same click as the way in, not the build number
@@ -633,7 +633,7 @@ without a second toast.
 **The mechanism underneath** is unchanged. The app asks GitHub's releases API, the new repo
 first and the old one when that fails. `installKind()` decides what a newer release can become:
 **appimage** (`$APPIMAGE` set) downloads the `.AppImage` beside the running file, checks the byte
-count and the release's `SHA256SUMS-*.txt` line for it, `chmod`s it to the running file's mode and
+count and SHA-256 against the signed manifest, `chmod`s it to the running file's mode and
 on "Restart to update" renames it over the running file and relaunches; **windows** (`win32` and
 `app.isPackaged`, 3.4.0) downloads the NSIS `.exe` under `<userData>/updates/`, checks size and
 checksum the same way, and on "Restart to update" spawns it detached with `/S --force-run
@@ -642,7 +642,17 @@ checksum the same way, and on "Restart to update" spawns it detached with `/S --
 reads `3.x ↗`) and opens the release page. The renderer hears `phase` changes (`current` |
 `available` | `downloading` | `ready` | `failed`) through the IPC bridge and shows the toast; the
 menu's "Check for updates…" runs the same path with `manual = true`, which is the only difference
-between silence and "you are current". **The Android
+between silence and "you are current". **Signed updates** (electron/releaseFetch.ts,
+releaseManifest.ts, hs1.ts): a newer tag is offered only after `release-manifest.json` (format
+`astrolabe-release-manifest/v1`; version; per asset name, size, SHA-256) verifies under
+`release-manifest.json.hsig`, an HS1 signature (ML-DSA-65 + Ed25519, both strict, context
+`astrolabe/release-manifest/v1`, release mode) under a key compiled into
+`electron/release-keys.ts` (generated from `keys/release-keys.txt`; test keys never copied, and
+`desktop dist` refuses to run with none). The manifest's version must be newer than the running
+one and equal the tag; the asset is chosen from the manifest, downloaded to at most its signed
+size and kept only on an exact size and SHA-256 match. Every failure refuses; `failed` then
+carries `reason: "unverified" | "mismatch"` so the toast says nothing was installed. No unsigned
+fallback (no legacy: the first signed release is the first HS1 one). **The Android
 shell** (mobile/, `UpdateCheck.java`, 3.4.0) asks the same endpoint once per launch on a thread,
 compares `tag_name` with `BuildConfig.VERSION_NAME`, and offers the first `.apk` asset in an
 AlertDialog (Update → `ACTION_VIEW` on the asset URL, the browser downloads and the package

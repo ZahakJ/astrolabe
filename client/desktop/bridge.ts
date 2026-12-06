@@ -49,6 +49,10 @@ export interface DesktopUpdateState {
   /** With "available": this build can download and install the release
    *  itself; false means the pill can only open the release page. */
   installable?: boolean;
+  /** With "failed": a refusal rather than a network failure. "unverified":
+   *  the release is not signed by a key this build trusts; "mismatch": the
+   *  download did not match the signed manifest and was deleted. */
+  reason?: "unverified" | "mismatch";
 }
 
 /** The one preference about updates: check and say, or stay quiet. */
