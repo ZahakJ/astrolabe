@@ -4,8 +4,8 @@
 // VERIFY ONLY. Nothing in the app signs, holds a private key or generates one;
 // the release machine signs with `hsig sign` (scripts/release-manifest.ts).
 //
-// The format, fixed by DESIGN-pq-signatures.md section 1 and hsig's reference
-// implementation (github.com/ZahakJ/hsig, commit abb6ac8), whose vector file
+// The format, fixed by DESIGN-pq-signatures.md section 1 and by the hsig
+// reference implementation (commit abb6ac8), whose vector file
 // tests/fixtures/hs1/hs1-vectors.json this module must agree with case by case:
 //
 //   M'   = Prefix || Label || byte(len(ctx)) || ctx || SHA-512(M)

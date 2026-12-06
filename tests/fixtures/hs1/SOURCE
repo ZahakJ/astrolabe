@@ -1,1 +1,3 @@
-# hs1-vectors.json: copied from github.com/ZahakJ/hsig testdata/pq/hs1-vectors.json at commit abb6ac8
+# hs1-vectors.json: testdata/pq/hs1-vectors.json of the hsig reference implementation, commit abb6ac8.
+# Kept byte-identical to the reference (its "about" text names the source repository), so its
+# SHA-256 matches the reference SHA256SUMS.

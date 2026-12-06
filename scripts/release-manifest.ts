@@ -8,7 +8,9 @@
 // the desktop updater refuses a release without them (electron/releaseFetch.ts).
 //
 //   --version  defaults to package.json's version
-//   --key      defaults to $ASTROLABE_RELEASE_KEY, then ~/.config/astrolabe/desktop.hs1key
+//   --key      defaults to $ASTROLABE_RELEASE_KEY, then ~/.config/astrolabe-release/desktop.hs1key
+//              (outside ~/.config/astrolabe, which is the app's own data folder: resetting
+//              the app must never touch the release key)
 //   --hsig     defaults to $HSIG, then `hsig` on PATH
 //   --out      defaults to the first asset's directory
 //   --pins     defaults to keys/release-keys.txt (tests only)
@@ -71,7 +73,7 @@ async function main(argv: string[]): Promise<void> {
   if (realPins.length === 0) fail(`${pinsPath} pins no release key; nothing signed. The owner runs ~/astrolabe-hs1-keys.sh first.`);
 
   const version = opts.get("--version") ?? (JSON.parse(readFileSync(path.join(root, "package.json"), "utf8")) as { version: string }).version;
-  const key = opts.get("--key") ?? process.env.ASTROLABE_RELEASE_KEY ?? path.join(os.homedir(), ".config/astrolabe/desktop.hs1key");
+  const key = opts.get("--key") ?? process.env.ASTROLABE_RELEASE_KEY ?? path.join(os.homedir(), ".config/astrolabe-release/desktop.hs1key");
   const hsig = opts.get("--hsig") ?? process.env.HSIG ?? "hsig";
   const outDir = opts.get("--out") ?? path.dirname(path.resolve(files[0]));
 

@@ -1,7 +1,7 @@
 // HS1 conformance: electron/hs1.ts against hsig's own vector file.
 //
 // tests/fixtures/hs1/hs1-vectors.json is a byte-for-byte copy of
-// hsig testdata/pq/hs1-vectors.json at commit abb6ac8 (github.com/ZahakJ/hsig),
+// testdata/pq/hs1-vectors.json of the hsig reference implementation at commit abb6ac8,
 // generated there from fixed public seeds. Its SHA-256 is pinned below and in
 // tests/fixtures/hs1/SHA256SUMS; a copy that drifts fails before any case runs.
 // Every case must get the verdict the Go reference (and hsig's independent
